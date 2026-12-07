@@ -696,7 +696,7 @@ function renderPizza() {
         <div class="pizza-stats-grid">
           <div class="pizza-stat-tile neutral">
             <div class="pizza-stat-label-row">
-              <span class="dot" style="background:var(--muted); margin-top:4px; flex-shrink:0;"></span>
+              <span class="dot" style="background:var(--warn); margin-top:4px; flex-shrink:0;"></span>
               <span class="pizza-stat-label">${isPaidTab ? "Unentschieden" : "Noch kein Gewinner"}</span>
             </div>
             <div class="pizza-stat-num">${isPaidTab ? stats.drawCount : stats.openCount}</div>
@@ -735,17 +735,17 @@ function renderPizza() {
           </div>
         ` : activeBets.map((bet) => {
           const status = resolvePizzaWinnerStatus(bet.winnerUserId, me?.id);
-          const badgeClass = status === PizzaWinnerStatus.LOCAL_USER ? "p1" : status === PizzaWinnerStatus.PARTNER ? "p2" : "";
+          const badgeClass = status === PizzaWinnerStatus.LOCAL_USER ? "p1" : status === PizzaWinnerStatus.PARTNER ? "p2" : "warn";
           const badgeBg = status === PizzaWinnerStatus.LOCAL_USER
             ? "var(--p1-soft)"
             : status === PizzaWinnerStatus.PARTNER
               ? "var(--p2-soft)"
-              : "var(--surface-var)";
+              : "var(--warn-soft)";
           const badgeColor = status === PizzaWinnerStatus.LOCAL_USER
             ? "var(--p1-text)"
             : status === PizzaWinnerStatus.PARTNER
               ? "var(--p2-text)"
-              : "var(--muted)";
+              : "var(--warn-text)";
           let winnerLabel = "Noch kein Gewinner";
           if (status === PizzaWinnerStatus.DRAW) {
             winnerLabel = "Unentschieden";

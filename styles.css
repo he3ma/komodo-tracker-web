@@ -11,6 +11,9 @@
   --p2: #C86446;
   --p2-soft: #FBE6DF;
   --p2-text: #8C3A23;
+  --warn: #C48A18;
+  --warn-soft: #FBF1D4;
+  --warn-text: #6B4C08;
   --nav-bg: #EDF2EE;
   --nav-pill: #CCE6DF;
   --danger: #B3261E;
@@ -29,6 +32,9 @@
   --p2: #EE9174;
   --p2-soft: #42271F;
   --p2-text: #FFD6C9;
+  --warn: #E8BE54;
+  --warn-soft: #3E3316;
+  --warn-text: #FBE5A4;
   --nav-bg: #171E1B;
   --nav-pill: #23433B;
   --danger: #F2B8B5;
@@ -353,6 +359,7 @@ html, body {
 }
 .owner-badge.p1 { background: var(--p1-soft); color: var(--p1-text); }
 .owner-badge.p2 { background: var(--p2-soft); color: var(--p2-text); }
+.owner-badge.warn { background: var(--warn-soft); color: var(--warn-text); }
 
 .fab {
   position: fixed;
@@ -517,7 +524,7 @@ html, body {
   flex-direction: column;
   justify-content: space-between;
 }
-.pizza-stat-tile.neutral { background: var(--surface-var); color: var(--text); }
+.pizza-stat-tile.neutral { background: var(--warn-soft); color: var(--warn-text); }
 .pizza-stat-tile.p1 { background: var(--p1-soft); color: var(--p1-text); }
 .pizza-stat-tile.p2 { background: var(--p2-soft); color: var(--p2-text); }
 
@@ -608,8 +615,8 @@ textarea.input {
   color: #fff;
 }
 .seg-btn.active-neutral {
-  background: var(--surface-var);
-  color: var(--text);
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 
 .modal-backdrop {
