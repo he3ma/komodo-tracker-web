@@ -1,4 +1,4 @@
-const CACHE_NAME = "komodo-tracker-pwa-20261128124749";
+const CACHE_NAME = "komodo-tracker-pwa-v3";
 const ASSETS = [
   "./",
   "./index.html",

@@ -121,6 +121,47 @@ export function payloadsEqual(a, b) {
   return true;
 }
 
+export const SHARED_PIZZA_FILE_NAME = "shared_pizza.json";
+
+export function mergeSharedPizzaPayloads(local, remote) {
+  const localBets = local?.pizzaBets || [];
+  if (!remote) {
+    return {
+      schemaVersion: 1,
+      pizzaBets: [...localBets].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    };
+  }
+  return {
+    schemaVersion: 1,
+    pizzaBets: mergeListByTimestamp(localBets, remote.pizzaBets)
+  };
+}
+
+export function sharedPizzaPayloadsEqual(a, b) {
+  if (!a || !b) return false;
+  const listA = a.pizzaBets || [];
+  const listB = b.pizzaBets || [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i++) {
+    const p1 = listA[i];
+    const p2 = listB[i];
+    if (
+      p1.id !== p2.id ||
+      p1.title !== p2.title ||
+      (p1.description || "") !== (p2.description || "") ||
+      p1.dateIso !== p2.dateIso ||
+      (p1.winnerUserId || null) !== (p2.winnerUserId || null) ||
+      Boolean(p1.isPaid) !== Boolean(p2.isPaid) ||
+      (p1.createdByUserId || "") !== (p2.createdByUserId || "") ||
+      p1.updatedAt !== p2.updatedAt ||
+      Boolean(p1.isDeleted) !== Boolean(p2.isDeleted)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const USER_FILE_REGEX = /^user_.*\.json$/;
 
 function baseHeaders(token, extra = {}) {
@@ -139,7 +180,11 @@ function mapHttpError(status) {
 }
 
 export const GitHubGistApi = {
-  async createPrivateGist(token, fileName, content) {
+  async createPrivateGistFiles(token, filesMap) {
+    const files = {};
+    for (const [name, content] of Object.entries(filesMap || {})) {
+      files[name] = { content };
+    }
     const res = await fetch("https://api.github.com/gists", {
       method: "POST",
       cache: "no-store",
@@ -147,7 +192,7 @@ export const GitHubGistApi = {
       body: JSON.stringify({
         description: "Komodo Tracker Sync (privat)",
         public: false,
-        files: { [fileName]: { content } }
+        files
       })
     });
     if (!res.ok) throw new Error(mapHttpError(res.status));
@@ -155,19 +200,31 @@ export const GitHubGistApi = {
     return data.id;
   },
 
-  async pushUserFile(token, gistId, fileName, content) {
+  async createPrivateGist(token, fileName, content) {
+    return this.createPrivateGistFiles(token, { [fileName]: content });
+  },
+
+  async pushFiles(token, gistId, filesMap) {
+    const entries = Object.entries(filesMap || {});
+    if (entries.length === 0) return;
+    const files = {};
+    for (const [name, content] of entries) {
+      files[name] = { content };
+    }
     const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId.trim())}`, {
       method: "PATCH",
       cache: "no-store",
       headers: baseHeaders(token, { "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        files: { [fileName]: { content } }
-      })
+      body: JSON.stringify({ files })
     });
     if (!res.ok) throw new Error(mapHttpError(res.status));
   },
 
-  async fetchAllUserFiles(token, gistId) {
+  async pushUserFile(token, gistId, fileName, content) {
+    return this.pushFiles(token, gistId, { [fileName]: content });
+  },
+
+  async fetchAllSyncFiles(token, gistId) {
     const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId.trim())}`, {
       method: "GET",
       cache: "no-store",
@@ -175,9 +232,15 @@ export const GitHubGistApi = {
     });
     if (!res.ok) throw new Error(mapHttpError(res.status));
     const gist = await res.json();
-    const files = {};
+    const userFiles = {};
+    let sharedPizzaJson = null;
+
     for (const [name, fileObj] of Object.entries(gist.files || {})) {
-      if (!USER_FILE_REGEX.test(name)) continue;
+      const isUserFile = USER_FILE_REGEX.test(name);
+      const isPizzaFile = name === SHARED_PIZZA_FILE_NAME;
+      if (!isUserFile && !isPizzaFile) continue;
+
+      let content;
       if (fileObj.truncated && fileObj.raw_url) {
         const rawRes = await fetch(fileObj.raw_url, {
           method: "GET",
@@ -185,11 +248,22 @@ export const GitHubGistApi = {
           headers: baseHeaders(token)
         });
         if (!rawRes.ok) throw new Error(mapHttpError(rawRes.status));
-        files[name] = await rawRes.text();
+        content = await rawRes.text();
       } else {
-        files[name] = fileObj.content || "";
+        content = fileObj.content || "";
+      }
+
+      if (isUserFile) {
+        userFiles[name] = content;
+      } else if (isPizzaFile) {
+        sharedPizzaJson = content;
       }
     }
-    return files;
+    return { userFiles, sharedPizzaJson };
+  },
+
+  async fetchAllUserFiles(token, gistId) {
+    const { userFiles } = await this.fetchAllSyncFiles(token, gistId);
+    return userFiles;
   }
 };

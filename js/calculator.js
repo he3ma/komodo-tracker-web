@@ -181,3 +181,71 @@ export function formatLastFeedAgo(entries, nowMs = Date.now()) {
   const days = Math.floor(diffMin / (24 * 60));
   return `Letzte vor ${days} ${days === 1 ? "Tag" : "Tagen"}`;
 }
+
+// --- Pizza-Funktionen ---
+
+export const PIZZA_PARTNER_PLACEHOLDER = "__PARTNER__";
+export const PIZZA_DRAW_SENTINEL = "__DRAW__";
+
+export const PizzaWinnerStatus = {
+  OPEN: "OPEN",
+  LOCAL_USER: "LOCAL_USER",
+  PARTNER: "PARTNER",
+  DRAW: "DRAW"
+};
+
+export function resolvePizzaWinnerStatus(winnerUserId, localUserId) {
+  const clean = String(winnerUserId || "").trim();
+  if (!clean) return PizzaWinnerStatus.OPEN;
+  if (clean === PIZZA_DRAW_SENTINEL) return PizzaWinnerStatus.DRAW;
+  if (localUserId && clean === localUserId) return PizzaWinnerStatus.LOCAL_USER;
+  return PizzaWinnerStatus.PARTNER;
+}
+
+export function winnerUserIdForSelection(status, localUserId, partnerUserId) {
+  if (status === PizzaWinnerStatus.OPEN) return null;
+  if (status === PizzaWinnerStatus.DRAW) return PIZZA_DRAW_SENTINEL;
+  if (status === PizzaWinnerStatus.LOCAL_USER) return localUserId;
+  return partnerUserId ? partnerUserId : PIZZA_PARTNER_PLACEHOLDER;
+}
+
+export function computePizzaStats(bets, localUserId) {
+  let openCount = 0;
+  let localWonCount = 0;
+  let partnerWonCount = 0;
+  let drawCount = 0;
+  const list = bets || [];
+  for (const bet of list) {
+    const status = resolvePizzaWinnerStatus(bet.winnerUserId, localUserId);
+    if (status === PizzaWinnerStatus.OPEN) openCount++;
+    else if (status === PizzaWinnerStatus.LOCAL_USER) localWonCount++;
+    else if (status === PizzaWinnerStatus.PARTNER) partnerWonCount++;
+    else drawCount++;
+  }
+  return {
+    total: list.length,
+    openCount,
+    localWonCount,
+    partnerWonCount,
+    drawCount
+  };
+}
+
+export function countPizzaBetsWithWinner(bets, localUserId) {
+  return (bets || []).filter((bet) => {
+    const status = resolvePizzaWinnerStatus(bet.winnerUserId, localUserId);
+    return status === PizzaWinnerStatus.LOCAL_USER || status === PizzaWinnerStatus.PARTNER;
+  }).length;
+}
+
+export function filterAndSortPizzaBets(bets, isPaid) {
+  const targetPaid = Boolean(isPaid);
+  return (bets || [])
+    .filter((b) => !b.isDeleted && Boolean(b.isPaid) === targetPaid)
+    .slice()
+    .sort((a, b) => {
+      const dateCmp = String(b.dateIso || "").localeCompare(String(a.dateIso || ""));
+      if (dateCmp !== 0) return dateCmp;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+}

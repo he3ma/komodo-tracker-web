@@ -16,13 +16,24 @@ import {
   formatDatePopupDe,
   formatDateLongDe,
   formatDateShortDe,
-  formatLastFeedAgo
+  formatLastFeedAgo,
+  PIZZA_PARTNER_PLACEHOLDER,
+  PIZZA_DRAW_SENTINEL,
+  PizzaWinnerStatus,
+  resolvePizzaWinnerStatus,
+  winnerUserIdForSelection,
+  computePizzaStats,
+  countPizzaBetsWithWinner,
+  filterAndSortPizzaBets
 } from "./calculator.js";
 import {
   encodePairingCode,
   decodePairingCode,
   mergeUserPayloads,
   payloadsEqual,
+  SHARED_PIZZA_FILE_NAME,
+  mergeSharedPizzaPayloads,
+  sharedPizzaPayloadsEqual,
   GitHubGistApi
 } from "./sync.js";
 
@@ -52,6 +63,7 @@ const persisted = loadPersistedState() || {
   partnerUsers: [],
   tasks: [],
   milkEntries: [],
+  pizzaBets: [],
   themeMode: "LIGHT",
   gistId: null,
   token: null,
@@ -59,11 +71,13 @@ const persisted = loadPersistedState() || {
 };
 if (!Array.isArray(persisted.tasks)) persisted.tasks = [];
 if (!Array.isArray(persisted.milkEntries)) persisted.milkEntries = [];
+if (!Array.isArray(persisted.pizzaBets)) persisted.pizzaBets = [];
 if (!Array.isArray(persisted.partnerUsers)) persisted.partnerUsers = [];
 
 const ui = {
   currentTab: "MILK",
   selectedMilkDateIso: todayIso(),
+  pizzaTab: "OPEN", // "OPEN" | "PAID"
   evalFilter: "ALL",
   evalSort: "WEEKLY_DESC",
   isSyncing: false,
@@ -74,7 +88,11 @@ const ui = {
   milkDialogOpen: false,
   editingMilkId: null,
   milkDraft: { dateIso: todayIso(), timeMinutes: nowTimeMinutes(), amountInput: "" },
-  calendarModal: null, // null | { target: 'DAY' | 'DRAFT', year: number, month: number }
+  pizzaDialogOpen: false,
+  editingPizzaId: null,
+  pizzaDraft: { title: "", description: "", dateIso: todayIso(), winnerStatus: PizzaWinnerStatus.OPEN, isPaid: false },
+  pizzaConfirmDelete: false,
+  calendarModal: null, // null | { target: 'DAY' | 'DRAFT' | 'PIZZA_DRAFT', year: number, month: number }
   timePickerOpen: false,
   pasteDialogOpen: false,
   pasteInput: "",
@@ -133,6 +151,10 @@ function activeMilkEntries() {
   return (persisted.milkEntries || []).filter((e) => !e.isDeleted);
 }
 
+function activePizzaBets() {
+  return (persisted.pizzaBets || []).filter((b) => !b.isDeleted);
+}
+
 function ownAllTasksIncludingDeleted(userId) {
   return (persisted.tasks || []).filter((t) => t.ownerId === userId);
 }
@@ -165,6 +187,8 @@ let lastAutoSyncAt = 0;
 function isAnyInputModalOpen() {
   return Boolean(
     ui.milkDialogOpen ||
+      ui.pizzaDialogOpen ||
+      ui.pizzaConfirmDelete ||
       ui.editorOpen ||
       ui.calendarModal ||
       ui.timePickerOpen ||
@@ -192,8 +216,9 @@ async function syncNow({ silent = false } = {}) {
   }
 
   try {
-    const files = await GitHubGistApi.fetchAllUserFiles(persisted.token, persisted.gistId);
-    const payloads = parsePayloads(files);
+    const syncFiles = await GitHubGistApi.fetchAllSyncFiles(persisted.token, persisted.gistId);
+    const payloads = parsePayloads(syncFiles.userFiles);
+    const filesToPush = {};
 
     if (persisted.localUser) {
       const localUser = persisted.localUser;
@@ -219,12 +244,7 @@ async function syncNow({ silent = false } = {}) {
       ];
 
       if (!remoteOwn || !payloadsEqual(merged, remoteOwn)) {
-        await GitHubGistApi.pushUserFile(
-          persisted.token,
-          persisted.gistId,
-          userFileName(merged.user.id),
-          JSON.stringify(merged, null, 2)
-        );
+        filesToPush[userFileName(merged.user.id)] = JSON.stringify(merged, null, 2);
       }
     }
 
@@ -243,6 +263,47 @@ async function syncNow({ silent = false } = {}) {
       (p.milkEntries || []).map((e) => ({ ...e, ownerId: p.user.id, isDeleted: Boolean(e.isDeleted) }))
     );
     persisted.milkEntries = [...ownMilk, ...partnerMilk];
+
+    const partnerId = partnerPayloads[0]?.user?.id || null;
+    const now = Date.now();
+    const localPizzaBets = (persisted.pizzaBets || []).map((b) => {
+      if (
+        partnerId &&
+        b.winnerUserId === PIZZA_PARTNER_PLACEHOLDER &&
+        b.createdByUserId === localId
+      ) {
+        return { ...b, winnerUserId: partnerId, updatedAt: Math.max((b.updatedAt || 0) + 1, now) };
+      }
+      return b;
+    });
+    const localPizzaPayload = {
+      schemaVersion: 1,
+      pizzaBets: localPizzaBets
+    };
+    let remotePizzaPayload = null;
+    if (syncFiles.sharedPizzaJson) {
+      try {
+        const parsedPizza = JSON.parse(syncFiles.sharedPizzaJson);
+        if (parsedPizza && Array.isArray(parsedPizza.pizzaBets)) {
+          remotePizzaPayload = parsedPizza;
+        }
+      } catch {
+        // ignore malformed shared pizza file
+      }
+    }
+    const mergedPizza = mergeSharedPizzaPayloads(localPizzaPayload, remotePizzaPayload);
+    persisted.pizzaBets = mergedPizza.pizzaBets;
+
+    const shouldPushPizza =
+      (!remotePizzaPayload && mergedPizza.pizzaBets.length > 0) ||
+      (remotePizzaPayload && !sharedPizzaPayloadsEqual(mergedPizza, remotePizzaPayload));
+    if (shouldPushPizza) {
+      filesToPush[SHARED_PIZZA_FILE_NAME] = JSON.stringify(mergedPizza, null, 2);
+    }
+
+    if (Object.keys(filesToPush).length > 0) {
+      await GitHubGistApi.pushFiles(persisted.token, persisted.gistId, filesToPush);
+    }
 
     persisted.lastSyncedAt = Date.now();
     persist();
@@ -275,11 +336,17 @@ async function createPrivateGistFromToken(tokenInput) {
       tasks: ownAllTasksIncludingDeleted(persisted.localUser.id),
       milkEntries: ownAllMilkIncludingDeleted(persisted.localUser.id)
     };
-    const gistId = await GitHubGistApi.createPrivateGist(
-      token,
-      userFileName(persisted.localUser.id),
-      JSON.stringify(payload, null, 2)
-    );
+    const files = {
+      [userFileName(persisted.localUser.id)]: JSON.stringify(payload, null, 2)
+    };
+    if ((persisted.pizzaBets || []).length > 0) {
+      files[SHARED_PIZZA_FILE_NAME] = JSON.stringify(
+        { schemaVersion: 1, pizzaBets: persisted.pizzaBets },
+        null,
+        2
+      );
+    }
+    const gistId = await GitHubGistApi.createPrivateGistFiles(token, files);
     persisted.gistId = gistId;
     persisted.token = token;
     persisted.lastSyncedAt = Date.now();
@@ -577,6 +644,148 @@ function renderMilk() {
   `;
 }
 
+function renderPizza() {
+  const me = persisted.localUser;
+  const partner = (persisted.partnerUsers || [])[0] || null;
+  const localName = me?.name || "Ich";
+  const partnerName = partner?.name || "Partner";
+  const userMap = new Map();
+  if (me) userMap.set(me.id, me.name);
+  for (const p of persisted.partnerUsers || []) userMap.set(p.id, p.name);
+
+  const allBets = activePizzaBets();
+  const openBets = filterAndSortPizzaBets(allBets, false);
+  const paidBets = filterAndSortPizzaBets(allBets, true);
+  const openTabCount = openBets.filter(
+    (b) => resolvePizzaWinnerStatus(b.winnerUserId, me?.id) !== PizzaWinnerStatus.DRAW
+  ).length;
+  const paidTabCount = countPizzaBetsWithWinner(paidBets, me?.id);
+  const isPaidTab = ui.pizzaTab === "PAID";
+  const activeBets = isPaidTab ? paidBets : openBets;
+  const stats = computePizzaStats(activeBets, me?.id);
+  const currentToday = todayIso();
+
+  return `
+    <div class="header-row" style="align-items:flex-start;">
+      <div>
+        <h1 class="header-title">Pizza</h1>
+        <p class="header-sub">Gemeinsame Pizzawetten</p>
+      </div>
+      ${isConnected()
+        ? `<button id="btnPizzaSync" class="icon-btn" title="Jetzt synchronisieren">${icon("sync", 16)}</button>`
+        : `<button id="btnPizzaSetup" class="btn btn-text">Sync einrichten</button>`
+      }
+    </div>
+
+    <div style="padding: 4px 16px 6px;">
+      <div class="segmented segmented-2" style="background:var(--surface);">
+        <button class="seg-btn ${!isPaidTab ? "active" : ""}" data-pizza-tab="OPEN">Offen (${openTabCount})</button>
+        <button class="seg-btn ${isPaidTab ? "active" : ""}" data-pizza-tab="PAID">Bezahlt (${paidTabCount})</button>
+      </div>
+    </div>
+
+    <div class="main-scroll stack-md" style="padding-bottom:104px;">
+      <div class="card stack-sm">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-size:11px; font-weight:800; letter-spacing:0.06em; color:var(--muted);">
+            ${isPaidTab ? "BEZAHLTE WETTEN" : "OFFENE WETTEN"}
+          </span>
+          <span style="font-size:12px; font-weight:800; color:var(--text);">Gesamt: ${stats.total}</span>
+        </div>
+
+        <div class="pizza-stats-grid">
+          <div class="pizza-stat-tile neutral">
+            <div class="pizza-stat-label-row">
+              <span class="dot" style="background:var(--muted); margin-top:4px; flex-shrink:0;"></span>
+              <span class="pizza-stat-label">${isPaidTab ? "Unentschieden" : "Noch kein Gewinner"}</span>
+            </div>
+            <div class="pizza-stat-num">${isPaidTab ? stats.drawCount : stats.openCount}</div>
+          </div>
+
+          <div class="pizza-stat-tile p1">
+            <div class="pizza-stat-label-row">
+              <span class="dot" style="background:var(--p1); margin-top:4px; flex-shrink:0;"></span>
+              <span class="pizza-stat-label">von ${esc(localName)} gewonnen</span>
+            </div>
+            <div class="pizza-stat-num">${stats.localWonCount}</div>
+          </div>
+
+          <div class="pizza-stat-tile p2">
+            <div class="pizza-stat-label-row">
+              <span class="dot" style="background:var(--p2); margin-top:4px; flex-shrink:0;"></span>
+              <span class="pizza-stat-label">von ${esc(partnerName)} gewonnen</span>
+            </div>
+            <div class="pizza-stat-num">${stats.partnerWonCount}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stack-sm">
+        ${activeBets.length === 0 ? `
+          <div class="card" style="text-align:center; padding:28px 20px;">
+            <div style="font-size:34px; margin-bottom:8px;">🍕</div>
+            <div style="font-size:16px; font-weight:700;">
+              ${isPaidTab ? "Noch keine bezahlten Pizzawetten" : "Keine offenen Pizzawetten"}
+            </div>
+            <p style="font-size:13px; color:var(--muted); margin:6px 0 0;">
+              ${isPaidTab
+                ? "Wetten, die als bezahlt markiert wurden, erscheinen hier."
+                : "Tippe unten rechts auf „+ Pizza“, um eine neue Wette einzutragen."}
+            </p>
+          </div>
+        ` : activeBets.map((bet) => {
+          const status = resolvePizzaWinnerStatus(bet.winnerUserId, me?.id);
+          const badgeClass = status === PizzaWinnerStatus.LOCAL_USER ? "p1" : status === PizzaWinnerStatus.PARTNER ? "p2" : "";
+          const badgeBg = status === PizzaWinnerStatus.LOCAL_USER
+            ? "var(--p1-soft)"
+            : status === PizzaWinnerStatus.PARTNER
+              ? "var(--p2-soft)"
+              : "var(--surface-var)";
+          const badgeColor = status === PizzaWinnerStatus.LOCAL_USER
+            ? "var(--p1-text)"
+            : status === PizzaWinnerStatus.PARTNER
+              ? "var(--p2-text)"
+              : "var(--muted)";
+          let winnerLabel = "Noch kein Gewinner";
+          if (status === PizzaWinnerStatus.DRAW) {
+            winnerLabel = "Unentschieden";
+          } else if (status === PizzaWinnerStatus.LOCAL_USER) {
+            winnerLabel = `von ${localName} gewonnen`;
+          } else if (status === PizzaWinnerStatus.PARTNER) {
+            const resolvedPartnerName = (bet.winnerUserId && bet.winnerUserId !== PIZZA_PARTNER_PLACEHOLDER)
+              ? (userMap.get(bet.winnerUserId) || partnerName)
+              : partnerName;
+            winnerLabel = `von ${resolvedPartnerName} gewonnen`;
+          }
+          return `
+            <div class="task-card" data-pizza-bet="${esc(bet.id)}">
+              <div style="display:flex; align-items:center; gap:12px; min-width:0; flex:1;">
+                <div style="width:40px; height:40px; border-radius:12px; background:${badgeBg}; display:flex; align-items:center; justify-content:center; font-size:18px; flex-shrink:0;">
+                  🍕
+                </div>
+                <div style="min-width:0; flex:1;">
+                  <div style="font-size:14px; font-weight:700; color:var(--text); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">
+                    ${esc(bet.title)}
+                  </div>
+                  <div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:4px;">
+                    <span style="font-size:12px; color:var(--muted);">${esc(formatDateShortDe(bet.dateIso, currentToday))}</span>
+                    <span class="owner-badge ${badgeClass}" style="${badgeClass ? "" : `background:${badgeBg}; color:${badgeColor};`}">${esc(winnerLabel)}</span>
+                    ${bet.isPaid ? `<span class="owner-badge p1">Bezahlt</span>` : ""}
+                  </div>
+                  ${bet.description ? `<div class="pizza-desc-preview">${esc(bet.description)}</div>` : ""}
+                </div>
+              </div>
+              <span style="color:var(--muted); flex-shrink:0;">${icon("edit", 15)}</span>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    </div>
+
+    <button id="btnAddPizza" class="fab">${icon("plus", 18)}<span>Pizza</span></button>
+  `;
+}
+
 function renderMyTasks() {
   const me = persisted.localUser;
   const mine = activeTasks()
@@ -855,6 +1064,7 @@ function renderSettingsSync() {
 function renderNav() {
   const tabs = [
     { id: "MILK", label: "Milch", emoji: "🍼" },
+    { id: "PIZZA", label: "Pizza", emoji: "🍕" },
     { id: "MY_TASKS", label: "Tasks", iconName: "list" },
     { id: "EVALUATION", label: "Auswertung", iconName: "chart" },
     { id: "PROFILE_SYNC", label: "Profil", iconName: "user" }
@@ -879,9 +1089,15 @@ const MONTHS_DE = [
 ];
 
 function renderCalendarModalHtml(cal) {
-  const activeIso = cal.target === "DAY" ? ui.selectedMilkDateIso : ui.milkDraft.dateIso;
+  const activeIso = cal.target === "DAY"
+    ? ui.selectedMilkDateIso
+    : cal.target === "PIZZA_DRAFT"
+      ? ui.pizzaDraft.dateIso
+      : ui.milkDraft.dateIso;
   const currentToday = todayIso();
-  const daysWithEntries = new Set(activeMilkEntries().map((e) => e.dateIso));
+  const daysWithEntries = cal.target === "PIZZA_DRAFT"
+    ? new Set(activePizzaBets().map((b) => b.dateIso))
+    : new Set(activeMilkEntries().map((e) => e.dateIso));
   const firstDay = new Date(cal.year, cal.month, 1);
   const startOffset = (firstDay.getDay() + 6) % 7; // Montag = 0
   const daysInMonth = new Date(cal.year, cal.month + 1, 0).getDate();
@@ -1019,6 +1235,85 @@ function renderModals() {
             ${ui.editingMilkId ? `<button id="btnDeleteMilk" class="btn btn-text" style="color:var(--p2); margin-right:auto;">Löschen</button>` : ""}
             <button id="btnCancelMilk" class="btn btn-text" style="color:var(--muted);">Abbrechen</button>
             <button id="btnSaveMilk" class="btn btn-primary" ${valid ? "" : "disabled"}>Speichern</button>
+          </div>
+        </div>
+      </div>
+    `);
+  }
+
+  if (ui.pizzaDialogOpen) {
+    const d = ui.pizzaDraft;
+    const meName = persisted.localUser?.name || "Ich";
+    const partnerName = (persisted.partnerUsers || [])[0]?.name || "Partner";
+    const valid = d.title.trim().length > 0;
+    parts.push(`
+      <div class="modal-backdrop center" id="pizzaBackdrop">
+        <div class="dialog stack-md">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="font-size:19px; font-weight:800;">${ui.editingPizzaId ? "Pizzawette bearbeiten" : "Pizzawette erfassen"}</div>
+            <button id="btnClosePizzaDialog" class="icon-btn" style="width:32px; height:32px; color:var(--muted);">${icon("x", 16)}</button>
+          </div>
+
+          <div>
+            <label class="field-label" for="pizzaTitleInput">Titel</label>
+            <input id="pizzaTitleInput" class="input" type="text" placeholder="Kurztext für die Übersicht" value="${esc(d.title)}" />
+          </div>
+
+          <div>
+            <label class="field-label" for="pizzaDescInput">Beschreibung</label>
+            <textarea id="pizzaDescInput" class="input" rows="3" placeholder="Details zur Wette (optional)">${esc(d.description)}</textarea>
+          </div>
+
+          <button id="btnPizzaPickDate" class="task-card" style="width:100%; background:var(--bg);">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <span style="color:var(--p1);">${icon("cal", 18)}</span>
+              <div style="text-align:left;">
+                <div style="font-size:11px; color:var(--muted); font-weight:600;">Datum</div>
+                <div style="font-size:14px; font-weight:700;">${esc(formatDatePopupDe(d.dateIso))}</div>
+              </div>
+            </div>
+            <span style="font-size:12px; font-weight:700; color:var(--p1);">Ändern</span>
+          </button>
+
+          <div>
+            <span class="field-label">Status / Gewinner</span>
+            <div class="segmented segmented-2" style="gap:6px;">
+              <button class="seg-btn ${d.winnerStatus === PizzaWinnerStatus.OPEN ? "active-neutral" : ""}" data-pizza-winner="${PizzaWinnerStatus.OPEN}">Offen</button>
+              <button class="seg-btn ${d.winnerStatus === PizzaWinnerStatus.DRAW ? "active-neutral" : ""}" data-pizza-winner="${PizzaWinnerStatus.DRAW}">Unentschieden</button>
+              <button class="seg-btn ${d.winnerStatus === PizzaWinnerStatus.LOCAL_USER ? "active" : ""}" data-pizza-winner="${PizzaWinnerStatus.LOCAL_USER}">${esc(meName)}</button>
+              <button class="seg-btn ${d.winnerStatus === PizzaWinnerStatus.PARTNER ? "active-p2" : ""}" data-pizza-winner="${PizzaWinnerStatus.PARTNER}">${esc(partnerName)}</button>
+            </div>
+          </div>
+
+          <div id="btnTogglePizzaPaid" class="pizza-switch-row" role="switch" aria-checked="${d.isPaid ? "true" : "false"}">
+            <div style="font-size:14px; font-weight:700;">Bezahlt</div>
+            <div class="switch-track ${d.isPaid ? "on" : ""}">
+              <div class="switch-thumb"></div>
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding-top:4px;">
+            ${ui.editingPizzaId ? `<button id="btnDeletePizza" class="btn btn-text" style="color:var(--p2); margin-right:auto;">Löschen</button>` : ""}
+            <button id="btnCancelPizza" class="btn btn-text" style="color:var(--muted);">Abbrechen</button>
+            <button id="btnSavePizza" class="btn btn-primary" ${valid ? "" : "disabled"}>Speichern</button>
+          </div>
+        </div>
+      </div>
+    `);
+  }
+
+  if (ui.pizzaConfirmDelete && ui.editingPizzaId) {
+    const bet = activePizzaBets().find((b) => b.id === ui.editingPizzaId);
+    parts.push(`
+      <div class="modal-backdrop center" style="z-index:70;">
+        <div class="dialog stack-md">
+          <div style="font-size:17px; font-weight:800;">Wette löschen?</div>
+          <p style="font-size:13px; color:var(--muted); margin:0;">
+            Möchtest du die Pizzawette „${esc(bet?.title || ui.pizzaDraft.title)}“ wirklich löschen?
+          </p>
+          <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <button id="btnPizzaDelCancel" class="btn btn-text" style="color:var(--muted);">Abbrechen</button>
+            <button id="btnPizzaDelConfirm" class="btn btn-danger-text">Löschen</button>
           </div>
         </div>
       </div>
@@ -1293,12 +1588,187 @@ function bindEvents() {
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.onclick = () => {
       ui.currentTab = btn.getAttribute("data-tab");
+      if (ui.currentTab === "PIZZA") {
+        ui.pizzaTab = "OPEN";
+      }
       render();
-      if (ui.currentTab === "MILK") {
+      if (ui.currentTab === "MILK" || ui.currentTab === "PIZZA") {
         autoSync();
       }
     };
   });
+
+  // Pizza Tab
+  const pizzaSync = document.getElementById("btnPizzaSync");
+  if (pizzaSync) pizzaSync.onclick = () => syncNow();
+  const pizzaSetup = document.getElementById("btnPizzaSetup");
+  if (pizzaSetup) pizzaSetup.onclick = () => { ui.currentTab = "PROFILE_SYNC"; render(); };
+
+  document.querySelectorAll("[data-pizza-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      ui.pizzaTab = btn.getAttribute("data-pizza-tab");
+      render();
+    };
+  });
+
+  const addPizzaBtn = document.getElementById("btnAddPizza");
+  if (addPizzaBtn) {
+    addPizzaBtn.onclick = () => {
+      ui.editingPizzaId = null;
+      ui.pizzaConfirmDelete = false;
+      ui.pizzaDraft = {
+        title: "",
+        description: "",
+        dateIso: todayIso(),
+        winnerStatus: PizzaWinnerStatus.OPEN,
+        isPaid: false
+      };
+      ui.pizzaDialogOpen = true;
+      render();
+    };
+  }
+
+  document.querySelectorAll("[data-pizza-bet]").forEach((card) => {
+    card.onclick = () => {
+      const id = card.getAttribute("data-pizza-bet");
+      const bet = activePizzaBets().find((b) => b.id === id);
+      if (!bet) return;
+      ui.editingPizzaId = bet.id;
+      ui.pizzaConfirmDelete = false;
+      ui.pizzaDraft = {
+        title: bet.title || "",
+        description: bet.description || "",
+        dateIso: bet.dateIso || todayIso(),
+        winnerStatus: resolvePizzaWinnerStatus(bet.winnerUserId, persisted.localUser?.id),
+        isPaid: Boolean(bet.isPaid)
+      };
+      ui.pizzaDialogOpen = true;
+      render();
+    };
+  });
+
+  // Pizza Dialog
+  const closePizza = document.getElementById("btnClosePizzaDialog");
+  if (closePizza) closePizza.onclick = () => { ui.pizzaDialogOpen = false; render(); };
+  const cancelPizza = document.getElementById("btnCancelPizza");
+  if (cancelPizza) cancelPizza.onclick = () => { ui.pizzaDialogOpen = false; render(); };
+  const pizzaBackdrop = document.getElementById("pizzaBackdrop");
+  if (pizzaBackdrop) {
+    pizzaBackdrop.onclick = (e) => {
+      if (e.target === pizzaBackdrop) { ui.pizzaDialogOpen = false; render(); }
+    };
+  }
+  const pizzaTitleEl = document.getElementById("pizzaTitleInput");
+  if (pizzaTitleEl) {
+    pizzaTitleEl.oninput = (e) => {
+      ui.pizzaDraft.title = e.target.value;
+      const saveBtn = document.getElementById("btnSavePizza");
+      if (saveBtn) saveBtn.disabled = e.target.value.trim().length === 0;
+    };
+  }
+  const pizzaDescEl = document.getElementById("pizzaDescInput");
+  if (pizzaDescEl) {
+    pizzaDescEl.oninput = (e) => {
+      ui.pizzaDraft.description = e.target.value;
+    };
+  }
+  const pickPizzaDate = document.getElementById("btnPizzaPickDate");
+  if (pickPizzaDate) pickPizzaDate.onclick = () => openCalendarFor("PIZZA_DRAFT", ui.pizzaDraft.dateIso);
+
+  document.querySelectorAll("[data-pizza-winner]").forEach((btn) => {
+    btn.onclick = () => {
+      const nextStatus = btn.getAttribute("data-pizza-winner");
+      ui.pizzaDraft.winnerStatus = nextStatus;
+      if (nextStatus === PizzaWinnerStatus.DRAW) {
+        ui.pizzaDraft.isPaid = true;
+      }
+      render();
+    };
+  });
+
+  const togglePizzaPaid = document.getElementById("btnTogglePizzaPaid");
+  if (togglePizzaPaid) {
+    togglePizzaPaid.onclick = () => {
+      ui.pizzaDraft.isPaid = !ui.pizzaDraft.isPaid;
+      render();
+    };
+  }
+
+  const savePizzaBtn = document.getElementById("btnSavePizza");
+  if (savePizzaBtn) {
+    savePizzaBtn.onclick = () => {
+      const title = ui.pizzaDraft.title.trim();
+      if (!title) return showToast("Bitte gib einen Titel ein.");
+      const description = ui.pizzaDraft.description.trim();
+      const localUserId = persisted.localUser?.id;
+      if (!localUserId) return showToast("Kein lokales Benutzerprofil vorhanden.");
+      const partnerId = (persisted.partnerUsers || [])[0]?.id || null;
+      const winnerUserId = winnerUserIdForSelection(ui.pizzaDraft.winnerStatus, localUserId, partnerId);
+      const now = Date.now();
+
+      if (ui.editingPizzaId) {
+        persisted.pizzaBets = (persisted.pizzaBets || []).map((b) =>
+          b.id === ui.editingPizzaId
+            ? {
+                ...b,
+                title,
+                description,
+                dateIso: ui.pizzaDraft.dateIso,
+                winnerUserId,
+                isPaid: Boolean(ui.pizzaDraft.isPaid),
+                updatedAt: now,
+                isDeleted: false
+              }
+            : b
+        );
+      } else {
+        persisted.pizzaBets.push({
+          id: uuid(),
+          title,
+          description,
+          dateIso: ui.pizzaDraft.dateIso,
+          winnerUserId,
+          isPaid: Boolean(ui.pizzaDraft.isPaid),
+          createdByUserId: localUserId,
+          createdAt: now,
+          updatedAt: now,
+          isDeleted: false
+        });
+      }
+
+      ui.pizzaDialogOpen = false;
+      persist();
+      render();
+      syncNow({ silent: true });
+    };
+  }
+
+  const delPizzaBtn = document.getElementById("btnDeletePizza");
+  if (delPizzaBtn) {
+    delPizzaBtn.onclick = () => {
+      ui.pizzaConfirmDelete = true;
+      render();
+    };
+  }
+  const pizzaDelCancel = document.getElementById("btnPizzaDelCancel");
+  if (pizzaDelCancel) pizzaDelCancel.onclick = () => { ui.pizzaConfirmDelete = false; render(); };
+  const pizzaDelConfirm = document.getElementById("btnPizzaDelConfirm");
+  if (pizzaDelConfirm) {
+    pizzaDelConfirm.onclick = () => {
+      const now = Date.now();
+      persisted.pizzaBets = (persisted.pizzaBets || []).map((b) =>
+        b.id === ui.editingPizzaId
+          ? { ...b, isDeleted: true, updatedAt: now }
+          : b
+      );
+      ui.pizzaConfirmDelete = false;
+      ui.pizzaDialogOpen = false;
+      persist();
+      showToast("Pizzawette gelöscht.");
+      render();
+      syncNow({ silent: true });
+    };
+  }
 
   // Milk Tab
   const milkSync = document.getElementById("btnMilkSync");
@@ -1445,6 +1915,7 @@ function bindEvents() {
     calToday.onclick = () => {
       const today = todayIso();
       if (ui.calendarModal?.target === "DAY") ui.selectedMilkDateIso = today;
+      else if (ui.calendarModal?.target === "PIZZA_DRAFT") ui.pizzaDraft.dateIso = today;
       else ui.milkDraft.dateIso = today;
       ui.calendarModal = null;
       render();
@@ -1454,6 +1925,7 @@ function bindEvents() {
     btn.onclick = () => {
       const iso = btn.getAttribute("data-cal-iso");
       if (ui.calendarModal?.target === "DAY") ui.selectedMilkDateIso = iso;
+      else if (ui.calendarModal?.target === "PIZZA_DRAFT") ui.pizzaDraft.dateIso = iso;
       else ui.milkDraft.dateIso = iso;
       ui.calendarModal = null;
       render();
@@ -1771,6 +2243,7 @@ function render() {
   } else {
     let screen = "";
     if (ui.currentTab === "MILK") screen = renderMilk();
+    else if (ui.currentTab === "PIZZA") screen = renderPizza();
     else if (ui.currentTab === "MY_TASKS") screen = renderMyTasks();
     else if (ui.currentTab === "EVALUATION") screen = renderEvaluation();
     else screen = renderSettingsSync();
